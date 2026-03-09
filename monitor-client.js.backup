@@ -1,0 +1,277 @@
+const WebSocket = require('ws');
+const readline = require('readline');
+
+const MONITOR_PORT = process.argv[2] || 3000;
+const ws = new WebSocket(`ws://localhost:${MONITOR_PORT}`);
+
+const sessions = new Map();
+const userSessions = new Map();
+let currentSessionId = null;
+let currentUsername = null;
+let watchMode = false;
+
+// 创建 readline - 只创建一次，永不销毁
+const rl = readline.createInterface({
+  input: process.stdin,
+  output: process.stdout,
+  prompt: 'monitor> '
+});
+
+ws.on('open', () => {
+  console.log('='.repeat(60));
+  console.log('已连接到 SSH 监控服务器');
+  console.log('='.repeat(60));
+  console.log('\n可用命令:');
+  console.log('  list                - 列出所有在线用户');
+  console.log('  watch <username>    - 监控指定用户');
+  console.log('  help                - 显示帮助');
+  console.log('  exit                - 退出监控客户端');
+  console.log('='.repeat(60) + '\n');
+  
+  rl.prompt();
+});
+
+ws.on('message', (data) => {
+  try {
+    const msg = JSON.parse(data);
+    handleMessage(msg);
+  } catch (err) {
+    console.error('解析消息失败:', err);
+  }
+});
+
+ws.on('close', () => {
+  console.log('\n与监控服务器的连接已断开');
+  process.exit(0);
+});
+
+ws.on('error', (err) => {
+  console.error('WebSocket 错误:', err.message);
+  process.exit(1);
+});
+
+function handleMessage(msg) {
+  switch (msg.type) {
+    case 'session_list':
+      if (!watchMode) {
+        console.log('\n当前在线用户:');
+        console.log('-'.repeat(60));
+        if (msg.sessions.length === 0) {
+          console.log('  (无在线用户)');
+        } else {
+          msg.sessions.forEach(s => {
+            sessions.set(s.id, s);
+            if (s.username) {
+              userSessions.set(s.username, s.id);
+              console.log(`  ${s.username} (来自 ${s.clientIP})`);
+              console.log(`    连接时间: ${new Date(s.startTime).toLocaleString()}`);
+            }
+          });
+        }
+        console.log('-'.repeat(60));
+        rl.prompt();
+      }
+      break;
+      
+    case 'session_started':
+      if (msg.username) {
+        const existingSession = sessions.get(msg.sessionId);
+        if (!existingSession || !existingSession.username) {
+          sessions.set(msg.sessionId, {
+            id: msg.sessionId,
+            username: msg.username,
+            clientIP: msg.clientIP,
+            startTime: msg.startTime
+          });
+          userSessions.set(msg.username, msg.sessionId);
+          
+          if (!watchMode) {
+            console.log(`\n[用户上线] ${msg.username} 已连接 (来自 ${msg.clientIP})`);
+            rl.prompt();
+          }
+        }
+      } else {
+        sessions.set(msg.sessionId, {
+          id: msg.sessionId,
+          username: null,
+          clientIP: msg.clientIP,
+          startTime: msg.startTime
+        });
+      }
+      break;
+      
+    case 'session_ended':
+      const endedSession = sessions.get(msg.sessionId);
+      if (endedSession && endedSession.username) {
+        userSessions.delete(endedSession.username);
+      }
+      sessions.delete(msg.sessionId);
+      
+      if (currentSessionId === msg.sessionId) {
+        console.log(`\n\n[用户下线] ${currentUsername} 已断开连接 (原因: ${msg.reason})`);
+        exitWatchMode();
+      } else if (!watchMode && endedSession && endedSession.username) {
+        console.log(`\n[用户下线] ${endedSession.username} 已断开连接`);
+        rl.prompt();
+      }
+      break;
+      
+    case 'session_output':
+      if (currentSessionId === msg.sessionId && watchMode) {
+        const output = Buffer.from(msg.data, 'base64').toString();
+        process.stdout.write(output);
+      }
+      break;
+  }
+}
+
+// 命令模式下的输入处理
+rl.on('line', (input) => {
+  if (watchMode) return;
+  
+  const parts = input.trim().split(/\s+/);
+  const cmd = parts[0];
+  
+  switch (cmd) {
+    case 'list':
+      ws.send(JSON.stringify({ type: 'list_sessions' }));
+      break;
+      
+    case 'watch':
+      const username = parts[1];
+      if (!username) {
+        console.log('错误: 请提供用户名');
+        console.log('用法: watch <username>');
+        rl.prompt();
+      } else {
+        const sessionId = userSessions.get(username);
+        if (!sessionId) {
+          console.log(`错误: 用户 ${username} 不在线`);
+          console.log('提示: 使用 list 命令查看在线用户');
+          rl.prompt();
+        } else {
+          enterWatchMode(username, sessionId);
+        }
+      }
+      break;
+      
+    case 'help':
+      console.log('\n可用命令:');
+      console.log('  list                - 列出所有在线用户');
+      console.log('  watch <username>    - 监控指定用户');
+      console.log('  help                - 显示帮助');
+      console.log('  exit                - 退出监控客户端');
+      console.log('\n示例:');
+      console.log('  watch smallpig      - 监控用户 smallpig');
+      rl.prompt();
+      break;
+      
+    case 'exit':
+      console.log('再见!');
+      ws.close();
+      process.exit(0);
+      break;
+      
+    default:
+      if (cmd) {
+        console.log(`未知命令: ${cmd}. 输入 'help' 查看帮助`);
+      }
+      rl.prompt();
+      break;
+  }
+});
+
+function enterWatchMode(username, sessionId) {
+  currentSessionId = sessionId;
+  currentUsername = username;
+  watchMode = true;
+  
+  // 暂停 readline（但不关闭）
+  rl.pause();
+  
+  // 清屏
+  console.clear();
+  
+  // 显示固定的顶部信息
+  console.log('='.repeat(60));
+  console.log(`  正在监控用户: ${username}`);
+  console.log('  Ctrl+D: 退出监控  |  Ctrl+K: 踢出用户');
+  console.log('='.repeat(60));
+  console.log('');
+  
+  // 启用原始模式
+  if (process.stdin.isTTY) {
+    process.stdin.setRawMode(true);
+  }
+  
+  // 添加原始输入监听器
+  process.stdin.on('data', handleWatchInput);
+}
+
+function exitWatchMode() {
+  watchMode = false;
+  const username = currentUsername;
+  currentSessionId = null;
+  currentUsername = null;
+  
+  // 移除原始输入监听器
+  process.stdin.removeAllListeners('data');
+  
+  // 恢复正常模式
+  if (process.stdin.isTTY) {
+    process.stdin.setRawMode(false);
+  }
+  
+  // 清屏
+  console.clear();
+  console.log(`已退出监控模式 (用户: ${username})\n`);
+  
+  // 恢复 readline（不重新创建）
+  rl.resume();
+  rl.prompt();
+}
+
+function handleWatchInput(data) {
+  if (!watchMode) return;
+  
+  const byte = data[0];
+  
+  // Ctrl+D (ASCII 4) - 退出监控模式
+  if (byte === 4) {
+    exitWatchMode();
+    return;
+  }
+  
+  // Ctrl+K (ASCII 11) - 踢出用户
+  if (byte === 11) {
+    ws.send(JSON.stringify({ type: 'kick_session', sessionId: currentSessionId }));
+    console.log(`\n[已踢出用户 ${currentUsername}]`);
+    exitWatchMode();
+    return;
+  }
+  
+  // 将原始按键数据直接发送到目标会话
+  ws.send(JSON.stringify({ 
+    type: 'send_input', 
+    sessionId: currentSessionId, 
+    data: data.toString()
+  }));
+}
+
+// 处理 Ctrl+C
+process.on('SIGINT', () => {
+  if (watchMode) {
+    // 在 watch 模式下，Ctrl+C 应该发送到目标会话
+  } else {
+    console.log('\n再见!');
+    ws.close();
+    process.exit(0);
+  }
+});
+
+// 确保退出时恢复终端状态
+process.on('exit', () => {
+  if (process.stdin.isTTY && process.stdin.isRaw) {
+    process.stdin.setRawMode(false);
+  }
+});

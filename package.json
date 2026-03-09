@@ -1,0 +1,19 @@
+{
+  "name": "ssh-way",
+  "version": "1.0.0",
+  "description": "SSH proxy server with real-time monitoring and session control",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "monitor": "node monitor-client.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": ["ssh", "proxy", "monitor", "session", "control"],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "ssh2": "^1.17.0",
+    "ws": "^8.19.0"
+  }
+}
